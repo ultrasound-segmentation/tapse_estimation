@@ -6,6 +6,8 @@ import torch.nn as nn
 
 # functions to perform preprocessing and resize of images
 
+CONTRAST_FACTOR = 1.1
+
 
 def resize_or_crop_image(img, keypoints, target_size=(256, 256)):
     """
@@ -123,7 +125,8 @@ def create_numpy_dataset(
 
 def preprocess_images(images_array, model_type="EchoCoder", device="cpu"):
     """
-    Convert grayscale images to float tensors with a channel dimension.
+    Convert grayscale images to float tensors with a channel dimension and
+    increase their contrast by ten percent.
 
     Accepted input shapes:
         (H, W)       -> one image
@@ -153,6 +156,8 @@ def preprocess_images(images_array, model_type="EchoCoder", device="cpu"):
             f"Expected image shape (H, W) or (N, H, W), "
             f"got {tuple(images_tensor.shape)}"
         )
+
+    images_tensor = F.adjust_contrast(images_tensor, CONTRAST_FACTOR)
 
     return images_tensor.to(device)
 
