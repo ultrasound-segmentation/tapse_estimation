@@ -126,7 +126,9 @@ def create_numpy_dataset(
 def preprocess_images(images_array, model_type="EchoCoder", device="cpu"):
     """
     Convert grayscale images to float tensors with a channel dimension and
-    increase their contrast by ten percent.
+    increase their contrast by ten percent. Each image is then normalized
+    independently to the [0, 1] range so training, testing, and inference
+    receive the same input distribution.
 
     Accepted input shapes:
         (H, W)       -> one image
@@ -158,6 +160,18 @@ def preprocess_images(images_array, model_type="EchoCoder", device="cpu"):
         )
 
     images_tensor = F.adjust_contrast(images_tensor, CONTRAST_FACTOR)
+
+    # Normalize each image independently after contrast adjustment. This is
+    # also required for inference, where images do not pass through the
+    # dataset class' final normalization step.
+    image_min = images_tensor.amin(dim=(-2, -1), keepdim=True)
+    image_max = images_tensor.amax(dim=(-2, -1), keepdim=True)
+    image_range = image_max - image_min
+    images_tensor = torch.where(
+        image_range > 0,
+        (images_tensor - image_min) / image_range,
+        torch.zeros_like(images_tensor),
+    )
 
     return images_tensor.to(device)
 

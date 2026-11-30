@@ -165,8 +165,14 @@ class KeypointDataset(Dataset):
         if self.transform:
             img, keypoint = apply_transform(img, keypoint, version=self.transform)
 
-        img = img - img.min()
-        img = img / img.max()
+        image_min = img.amin(dim=(-2, -1), keepdim=True)
+        image_max = img.amax(dim=(-2, -1), keepdim=True)
+        image_range = image_max - image_min
+        img = torch.where(
+            image_range > 0,
+            (img - image_min) / image_range,
+            torch.zeros_like(img),
+        )
 
         return img, keypoint
 
