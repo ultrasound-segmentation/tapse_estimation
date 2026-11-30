@@ -22,6 +22,7 @@ from models.models import (
     ResNeXt50Regression,
 )
 from models.improved_unet import ImprovedUnet
+from models.foundation_models import EchoCLIPUNet
 from postprocessing.coordinates_calculation_from_masks import center_of_mass
 from dataloader.preprocessing import preprocess_images
 from utils.plot import save_image, visualize_image
@@ -139,6 +140,30 @@ def parse_args():
         type=int,
         default=0,
         help="Number of residual blocks in the model when using monai unet",
+    )
+    parser.add_argument(
+        "--wandb_run_name",
+        type=str,
+        default=None,
+        help="Name of the wandb run (default: <model><loss>_augm<version>)",
+    )
+    parser.add_argument(
+        "--freeze_encoder",
+        action="store_true",
+        help="echoclip_unet only: freeze the pretrained EchoCLIP encoder, train only the decoder",
+    )
+    parser.add_argument(
+        "--encoder_lr_scale",
+        type=float,
+        default=0.1,
+        help="echoclip_unet only: encoder lr = initial_lr * encoder_lr_scale",
+    )
+    parser.add_argument(
+        "--echoclip_weights",
+        type=str,
+        default=None,
+        help="echoclip_unet only: local path to open_clip_pytorch_model.bin "
+        "(default: $ECHOCLIP_WEIGHTS, else Hugging Face cache/download)",
     )
 
     return parser.parse_args()
@@ -279,6 +304,23 @@ def train_model(
 
             break
 
+    # If early stopping never triggered, the best weights only exist in
+    # checkpoint_path. Copy them so save_model_path always has best/last models.
+    if save_model_path and not early_stopping.early_stop:
+        torch.save(
+            {"model_state_dict": model.state_dict()},
+            os.path.join(save_model_path, "last_model.pth"),
+        )
+        model.load_state_dict(
+            torch.load(
+                os.path.join(checkpoint_path, "best_model.pth"), map_location=device
+            )["model_state_dict"]
+        )
+        torch.save(
+            {"model_state_dict": model.state_dict()},
+            os.path.join(save_model_path, "best_model.pth"),
+        )
+
     print("Training complete!")
     print(f"results saved in {save_model_path}")
 
@@ -395,13 +437,16 @@ def main():
     wandb.init(
         project=args.wandb_project,
         entity=args.wandb_entity,
-        name=f"{args.model}{args.loss}_augm{args.augm_version}",  # Set a meaningful run name
+        name=args.wandb_run_name
+        or f"{args.model}{args.loss}_augm{args.augm_version}",
         config={
             "epochs": args.epochs,
             "batch_size": args.batch_size,
             "learning_rate": args.initial_lr,
             "patience": args.patience,
-            "model": "U-Net",
+            "model": args.model,
+            "freeze_encoder": args.freeze_encoder,
+            "encoder_lr_scale": args.encoder_lr_scale,
             "augmentation_version": args.augm_version,
             "loss_type": args.loss,
             "seed": args.seed,
@@ -474,6 +519,20 @@ def main():
             model.load_state_dict(
                 torch.load(args.model_path, map_location=device)["model_state_dict"]
             )
+    elif args.model == "echoclip_unet":
+        # The EchoCLIP encoder is always initialised from the foundation-model
+        # weights; --from_scratch only means "no fine-tuned checkpoint".
+        model = EchoCLIPUNet(
+            pretrained=True,
+            freeze_encoder=args.freeze_encoder,
+            weights_path=args.echoclip_weights,
+        ).to(device)
+        if not args.from_scratch:
+            model.load_state_dict(
+                torch.load(args.model_path, map_location=device)["model_state_dict"]
+            )
+    else:
+        raise ValueError(f"Unknown model: {args.model}")
     # elif args.model == "improved_unet":
     #     model = ImprovedUnet(in_channels=1, out_channels=args.num_keypoints, max_channels=32).to(device)
     #     if args.from_scratch:
@@ -489,7 +548,29 @@ def main():
     if args.loss == "gaussian":
         criterion = GaussianKeypointLoss(sigma=20)
 
-    optimizer = optim.Adam(model.parameters(), lr=args.initial_lr, weight_decay=1e-5)
+    if args.model == "echoclip_unet":
+        # Smaller lr for the pretrained encoder so fine-tuning does not destroy
+        # the foundation-model features.
+        encoder_params = [p for p in model.encoder.parameters() if p.requires_grad]
+        decoder_params = [
+            p
+            for n, p in model.named_parameters()
+            if not n.startswith("encoder.") and p.requires_grad
+        ]
+        # decoder group last: the custom scheduler logs the last group's lr
+        param_groups = []
+        if encoder_params:
+            param_groups.append(
+                {"params": encoder_params, "lr": args.initial_lr * args.encoder_lr_scale}
+            )
+        param_groups.append({"params": decoder_params, "lr": args.initial_lr})
+        optimizer = optim.Adam(param_groups, weight_decay=1e-5)
+        n_train = sum(p.numel() for g in param_groups for p in g["params"])
+        print(f"Trainable parameters: {n_train:,}")
+    else:
+        optimizer = optim.Adam(
+            model.parameters(), lr=args.initial_lr, weight_decay=1e-5
+        )
 
     # Train the model
     save_model_path = (

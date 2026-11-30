@@ -366,6 +366,12 @@ if __name__ == "__main__":
         action="store_true",
         help="Calculate median and 5-95 percentiles",
     )
+    parser.add_argument(
+        "--save_path",
+        type=str,
+        default="data/results/",
+        help="Directory for Bland-Altman plots and statistics",
+    )
     args = parser.parse_args()
     manual_annotated_path = os.getenv("GROUND_TRUTH_EXCEL", "")
 
@@ -376,7 +382,7 @@ if __name__ == "__main__":
 
     # saves results in the same folder where the excel with the predictions were
     # this file should be named best_unet.xlsx
-    save_path = "data/results/"
+    save_path = args.save_path
     # call of the function
     analysis(
         manual_annotated_path,

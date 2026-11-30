@@ -11,7 +11,7 @@ from twod.dataloader.preprocessing import (
     apply_lut,
     resize_or_crop_image_np_nokeypoints,
 )
-from twod.models.models import Unet
+from twod.models.foundation_models import build_model, SUPPORTED_MODELS
 from twod.postprocessing.coordinates_calculation_from_masks import center_of_mass
 from twod.pipeline_testing.auto_idx_calculation.indices_calculation import (
     find_parallel_direction,
@@ -335,6 +335,13 @@ def main():
     parser.add_argument(
         "--model_path", type=str, required=True, help="Path to model checkpoint"
     )
+    parser.add_argument(
+        "--model",
+        type=str,
+        choices=SUPPORTED_MODELS,
+        default="monai_U-Net",
+        help="Architecture of the checkpoint",
+    )
     parser.add_argument("--depth", type=int, default=6, help="U-Net depth")
     parser.add_argument(
         "--filters", type=int, default=16, help="Number of filters to start"
@@ -447,9 +454,16 @@ def main():
     paths = df["path"].dropna().tolist()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    model = Unet(
-        depth=args.depth, start_filts=args.filters, num_residuals=args.residuals
-    ).to(device)
+    if args.model == "echoclip_unet":
+        # all weights come from the fine-tuned checkpoint
+        model = build_model(args.model, pretrained=False).to(device)
+    else:
+        model = build_model(
+            args.model,
+            depth=args.depth,
+            start_filts=args.filters,
+            num_residuals=args.residuals,
+        ).to(device)
     model.load_state_dict(
         torch.load(args.model_path, map_location=device)["model_state_dict"]
     )

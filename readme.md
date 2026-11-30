@@ -90,6 +90,22 @@ sbatch validation.sh
 ### 6. Optional: create illustrative videos
 sbatch video_creation.sh
 
+## Running full experiments (incl. the EchoCLIP foundation model)
+[`run_pipeline.sh`](./run_pipeline.sh) runs steps 2–6 in one job for a single experiment and writes everything to `twod/runs/<RUN_NAME>/` and `data/experiments/<RUN_NAME>/`, so experiments never overwrite each other:
+
+```bash
+RUN_NAME=unet_baseline MODEL=monai_U-Net sbatch run_pipeline.sh
+RUN_NAME=echoclip MODEL=echoclip_unet AUGM=7 sbatch run_pipeline.sh
+```
+
+`MODEL=echoclip_unet` is a U-Net decoder on top of the image encoder of [EchoCLIP](https://huggingface.co/mkaichristensen/echo-clip), a ConvNeXt-Base trained on ~1M echocardiograms (see [`twod/models/foundation_models.py`](twod/models/foundation_models.py)). Download its weights once on the login node (compute jobs run offline):
+
+```bash
+python -c "from huggingface_hub import hf_hub_download; hf_hub_download('mkaichristensen/echo-clip', 'open_clip_pytorch_model.bin')"
+```
+
+[`submit_experiments.sh`](./submit_experiments.sh) submits the U-Net baselines and the EchoCLIP variants at once: `bash submit_experiments.sh`.
+
 
 ## Formatting
 

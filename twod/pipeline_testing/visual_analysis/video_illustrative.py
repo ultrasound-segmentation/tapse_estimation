@@ -1,3 +1,4 @@
+import argparse
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
 import numpy as np
@@ -123,12 +124,30 @@ def create_video(frames_dir, output_path, df, id, black_width=400, fps=5, scale=
 
 
 if __name__ == "__main__":
-    prediction_excel = "data/predictions.xlsx"
+    parser = argparse.ArgumentParser(description="Create illustrative videos")
+    parser.add_argument(
+        "--prediction_excel",
+        default="data/predictions.xlsx",
+        help="Cleaned predictions excel written by statystical_analysis.py",
+    )
+    parser.add_argument(
+        "--prediction_folder",
+        default="data/predictions_path",
+        help="Folder with per-patient prediction images from test_models.py",
+    )
+    parser.add_argument(
+        "--output_folder",
+        default="data/illustrated_video",
+        help="Where to save the videos",
+    )
+    args = parser.parse_args()
+
+    prediction_excel = args.prediction_excel
     manual_excel = os.getenv("GROUND_TRUTH_EXCEL")
 
-    prediction_folder = "data/predictions_path"
+    prediction_folder = args.prediction_folder
     folder = os.getenv("DATASET_PATH")
-    output_folder = "data/illustrated_video"
+    output_folder = args.output_folder
 
     # --- Load and merge auto + manual ---
     auto_df = pd.read_excel(prediction_excel)

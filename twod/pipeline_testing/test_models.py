@@ -14,7 +14,7 @@ from dataloader.preprocessing import (
 )
 from utils.plot import save_image, save_image_ann_pred
 from postprocessing.coordinates_calculation_from_masks import center_of_mass
-from models.models import Unet
+from models.foundation_models import build_model, SUPPORTED_MODELS
 
 from dotenv import load_dotenv
 
@@ -208,17 +208,42 @@ def main():
         default=20,
         help="Threshold for sudden movement detection",
     )
+    parser.add_argument(
+        "--model",
+        type=str,
+        choices=SUPPORTED_MODELS,
+        default="monai_U-Net",
+        help="Architecture of the checkpoint",
+    )
+    parser.add_argument(
+        "--model_path",
+        type=str,
+        default="checkpoints/best_model.pth",
+        help="Path to model checkpoint",
+    )
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default="data/predictions_path",
+        help="Where to save images, keypoint_stats.xlsx and boxplots",
+    )
     args = parser.parse_args()
 
-    model_checkpoint = "checkpoints/best_model.pth"
+    model_checkpoint = args.model_path
     test_path = os.getenv("DATASET_PATH")
-    save_model_path = "data/predictions_path"
+    save_model_path = args.output_dir
 
     os.makedirs(save_model_path, exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    model = Unet(depth=6, start_filts=8, num_residuals=0).to(device)
+    if args.model == "echoclip_unet":
+        # all weights come from the fine-tuned checkpoint
+        model = build_model(args.model, pretrained=False).to(device)
+    else:
+        model = build_model(args.model, depth=6, start_filts=8, num_residuals=0).to(
+            device
+        )
     model.load_state_dict(
         torch.load(model_checkpoint, map_location=device)["model_state_dict"]
     )
