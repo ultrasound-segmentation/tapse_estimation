@@ -6,7 +6,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --mem=32G
 #SBATCH --nodes=1
-#SBATCH --output=logs/testing.txt      # Specifying 'stdout'
+#SBATCH --output=logs/twod/testing_%j.txt      # %j = job id
 
 
 WORKDIR=${SLURM_SUBMIT_DIR}

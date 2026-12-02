@@ -42,36 +42,10 @@ def read_dicom_name(file_path):
 
 
 if __name__ == "__main__":
-    read_dicom_name(
-        r"data/2d_focused_rv/RV focused TEE images_complete/__103151/P3KAFSO2"
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Print the patient name of a DICOM file"
     )
-    # folder = r"data/2d_focused_rv/RV focused TEE images_complete"
-    # patients = []
-
-    # # Prima iterazione per raccogliere tutti i pazienti unici
-    # for subf in os.listdir(folder):
-    #     subf_path = os.path.join(folder, subf)
-    #     for file in os.listdir(subf_path):
-    #         file_path = os.path.join(subf_path, file)
-    #         patient = read_dicom_name(file_path)
-
-    #         if patient:
-    #             patients.append(patient)
-
-    # # Creazione di un dizionario con liste vuote per ogni paziente unico
-    # unique_patients_dict = {patient: [] for patient in set(patients)}
-
-    # # Seconda iterazione per riempire le liste con i percorsi dei file
-    # for subf in os.listdir(folder):
-    #     subf_path = os.path.join(folder, subf)
-    #     for file in os.listdir(subf_path):
-    #         file_path = os.path.join(subf_path, file)
-    #         patient = read_dicom_name(file_path)
-    #         if patient:
-    #             unique_patients_dict[patient].append(file_path)
-
-    # # Stampa del risultato
-    # for patient, files in unique_patients_dict.items():
-    #     print(f"Patient: {patient}")
-    #     for f in files:
-    #         print(f"  - {f}")
+    parser.add_argument("dicom_file")
+    read_dicom_name(parser.parse_args().dicom_file)

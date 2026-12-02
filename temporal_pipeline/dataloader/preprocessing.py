@@ -492,7 +492,3 @@ def resize_or_crop_image_torch(imgs, keypoints, target_size=(256, 256)):
         new_keypoints[i] = kp
 
     return new_imgs, new_keypoints
-
-
-if __name__ == "__main__":
-    create_numpy_dataset()

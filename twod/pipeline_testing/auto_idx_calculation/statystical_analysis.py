@@ -339,9 +339,10 @@ def analysis(
         ]
         preds = preds.drop(columns=[c for c in cols_to_drop if c in preds.columns])
 
-        # Save cleaned predictions file next to the original
+        # Save cleaned predictions file with the other results
+        # (next to the original if no save_path is given)
         pred_out_path = os.path.join(
-            os.path.dirname(automatic_path), "predictions.xlsx"
+            save_path or os.path.dirname(automatic_path), "predictions.xlsx"
         )
         preds.to_excel(pred_out_path, index=False)
         print(f"Saved cleaned predictions file at: {pred_out_path}")
@@ -366,6 +367,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Calculate median and 5-95 percentiles",
     )
+    parser.add_argument(
+        "--save_path",
+        default="data/twod_results/",
+        help="Folder where plots and statistics are saved",
+    )
     args = parser.parse_args()
     manual_annotated_path = os.getenv("GROUND_TRUTH_EXCEL", "")
 
@@ -374,9 +380,8 @@ if __name__ == "__main__":
     # remove if not needed
     patient_ids = [100, 111, 140, 149, 160, 170, 190, 198, 199, 920]
 
-    # saves results in the same folder where the excel with the predictions were
-    # this file should be named best_unet.xlsx
-    save_path = "data/results/"
+    save_path = args.save_path
+    os.makedirs(save_path, exist_ok=True)
     # call of the function
     analysis(
         manual_annotated_path,

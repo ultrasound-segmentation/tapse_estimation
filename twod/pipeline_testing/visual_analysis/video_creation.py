@@ -142,10 +142,10 @@ def explore_h5(name, obj):
 
 if __name__ == "__main__":
     prediction_folder = (
-        "data/predictions_path"  # path to the folders with the single frames
+        "data/twod_results/testing"  # path to the folders with the single frames
     )
     folder = os.getenv("DATASET_PATH")  # path to the h5 files with requency info
-    output_folder = "data/video"
+    output_folder = "data/twod_results/video"
     patients = []
     frequencies = []
     for subfolder in os.listdir(folder):

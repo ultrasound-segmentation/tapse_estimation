@@ -2,8 +2,8 @@ import os
 import cupy as cp
 import h5py
 import numpy as np
-from utils.plot import visualize_image, VolumeViewer
-from utils.extract_slices import (
+from temporal_pipeline.utils.plot import visualize_image, VolumeViewer
+from temporal_pipeline.utils.extract_slices import (
     slice_volume_z,
     signed_angle_between_vectors_gpu,
     center_volume,

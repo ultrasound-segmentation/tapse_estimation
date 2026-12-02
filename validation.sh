@@ -7,7 +7,7 @@
 #SBATCH --constraint="a100"     # Defining the GPU type to be used
 #SBATCH --mem=16G                 # Asking for 16GB RAM
 #SBATCH --nodes=1
-#SBATCH --output=logs/validation.txt      # Specifying 'stdout'
+#SBATCH --output=logs/twod/validation_%j.txt      # %j = job id
 
 
 

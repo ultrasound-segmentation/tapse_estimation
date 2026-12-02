@@ -91,6 +91,12 @@ def create_video_from_h5(file_path, output_video_path, num_landmarks=3, fps=30):
 
 if __name__ == "__main__":
 
-    folder = r"runs/exp24"
-    output = r"D:\mmissana\results_video.mp4"
-    create_video_from_images(folder, output, fps=5)
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Create a video from PNG images")
+    parser.add_argument("--images_folder", required=True, help="folder with PNG images")
+    parser.add_argument("--output", default="data/results_video.mp4")
+    parser.add_argument("--fps", type=int, default=5)
+    cli_args = parser.parse_args()
+
+    create_video_from_images(cli_args.images_folder, cli_args.output, fps=cli_args.fps)

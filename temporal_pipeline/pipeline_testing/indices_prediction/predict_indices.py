@@ -1,116 +1,125 @@
-import torch
-from torch.utils.data import DataLoader
 import argparse
+import os
+
+from dotenv import load_dotenv
 
 from temporal_pipeline.pipeline_testing.indices_prediction.prediction_utils import (
     Predictor,
 )
 
-"""THis code is used to predict the clinical indices from a folder of test data.
-* Since I can't predict directly from the dicom data, but some of the information I need 
-* is on the dicom, the dataset should contain both files
-* the folder should look lije this:
+load_dotenv()
 
-    |--test_dicom
-    |--|--100
-    |--|--111
-    |--|--140
-    |--|--149
-    |--|--160
-    |--|--170
-    |--|--190
-    |--|--198
-    |--|--199
-    |--|--920
-    |--test_hdf5
-    |--|--100
-    |--|--111
-    |--|--140
-    |--|--149
-    |--|--160
-    |--|--170
-    |--|--190
-    |--|--198
-    |--|--199
-    |--|--920
- 
- * with each subfolder containing the relative hdf5 or dicom (without extension)
- * files.
+"""Predict the clinical indices with a trained temporal model.
 
- example usage:
+Works like twod/pipeline_testing/auto_idx_calculation/indices_prediction.py:
+the Excel file has a "path" column with the h5 files relative to --h5_dir
+(DATASET_PATH in .env), without extension, e.g. "100/P4297P80". The index
+columns are filled in and the Excel is saved to --output_path, which can be
+analysed with twod/pipeline_testing/auto_idx_calculation/statystical_analysis.py.
 
-python3 temporal_pipeline/pipeline_testing/indices_prediction/predict_indices.py 
-    --excel_path "/Users/mmissana/Desktop/tapse_estimation/data/ba_plots/excel_with_indices.xlsx" 
-    --heatmap_method --model_checkpoints "/Users/mmissana/Desktop/Best_model_Unet_6_mag/best.pt" 
-    --test_set_path "/Users/mmissana/Desktop/tapse_estimation/data/test_set_for_prediction" 
-    --thresh 50 
-    --gt_excel_path "/Users/mmissana/Desktop/tapse_estimation/data/ba_plots/maesurements_jinyang_modified_for_analysis.xlsx"
+Example:
 
- """
+python temporal_pipeline/pipeline_testing/indices_prediction/predict_indices.py \
+    --excel_path data/patients.xlsx \
+    --output_path data/temporal_results/<run name>/temporal_predictions.xlsx \
+    --model_checkpoints temporal_pipeline/runs/<run name>/best.pt \
+    --heatmap_method \
+    --best_combination --avg_all
+"""
 
 
-# Argument parser
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="test the trained model and save the images with predictions"
+        description="Predict RV indices from h5 files with a temporal model."
     )
     parser.add_argument(
         "--excel_path",
         type=str,
         required=True,
-        help="path where to save the excel. Example: ",
+        help="Excel with a 'path' column listing the acquisitions",
     )
     parser.add_argument(
-        "--heatmap_method",
-        action="store_true",
-        help="if the  model was trained with the heatmap method",
+        "--output_path",
+        type=str,
+        default=None,
+        help="Where to save the Excel with the predictions (default: overwrite --excel_path)",
+    )
+    parser.add_argument(
+        "--h5_dir",
+        type=str,
+        default=os.getenv("DATASET_PATH"),
+        help="Directory with the h5 files (default: DATASET_PATH in .env)",
     )
     parser.add_argument(
         "--model_checkpoints",
         type=str,
         required=True,
-        help="Path to the checkpoints of the trained model",
+        help="Path to the checkpoint (best.pt) of the trained model",
     )
     parser.add_argument(
-        "--test_set_path",
-        type=str,
-        required=True,
-        help="path of the folder with the hdf5/dicom files",
+        "--heatmap_method",
+        action="store_true",
+        help="The model was trained with --heatmap_training (coordinates from argmax). "
+        "Otherwise coordinates are extracted with the center of mass",
     )
     parser.add_argument(
         "--thresh",
-        type=int,
-        default=0,
-        help="threshold of confidence for the model predictions",
+        type=float,
+        default=None,
+        help="Heatmap confidence threshold: predictions with a heatmap maximum "
+        "below this value are discarded and interpolated from neighbouring frames",
     )
-    parser.add_argument(
-        "--unet_initial_channels",
-        type=int,
-        default=16,
-        help="number of filters in the first layer of the UNet",
-    )
-    parser.add_argument(
-        "--unet_res_units",
-        type=int,
-        default=2,
-        help="number of residual units the UNet",
-    )
+    parser.add_argument("--unet_initial_channels", type=int, default=16)
+    parser.add_argument("--unet_res_units", type=int, default=2)
     parser.add_argument(
         "--window_len",
         type=int,
         default=32,
-        help="number of frames the model receives in input",
+        help="Number of frames the model receives in input (as in training)",
+    )
+    # options of the twod index calculation
+    parser.add_argument(
+        "--filter",
+        type=str,
+        choices=["kalman", "avg", "none", "both"],
+        default="none",
+        help="Filter applied to the coordinates before calculating the indices",
     )
     parser.add_argument(
-        "--gt_excel_path",
+        "--reduction",
         type=str,
-        help="path to ground truth excel for Bland-Altman analysis",
+        choices=["mean", "max", "min", "median"],
+        default="max",
+        help="How the indices of multiple heartbeats are combined",
+    )
+    parser.add_argument(
+        "--area_method", type=str, choices=["triangle", "spline"], default="spline"
+    )
+    parser.add_argument(
+        "--best_combination",
+        action="store_true",
+        help="Use the best filter/reduction per index found for the twod pipeline",
+    )
+    parser.add_argument(
+        "--threshold_avg",
+        type=int,
+        default=4,
+        help="Threshold for the sudden-movement (avg) filter",
+    )
+    parser.add_argument(
+        "--avg_all",
+        action="store_true",
+        help="With --best_combination: average all heartbeats, and save the "
+        "number of heartbeats and frames",
     )
     return parser.parse_args()
 
 
-args = parse_args()
+def main():
+    args = parse_args()
+    predictor = Predictor(args)
+    predictor.predict_excel(args.excel_path, args.h5_dir, args.output_path)
 
-predictor = Predictor(args)
-predictor.create_prediction_excel()
-predictor.predict()
+
+if __name__ == "__main__":
+    main()

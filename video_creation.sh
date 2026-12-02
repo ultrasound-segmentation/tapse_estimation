@@ -7,7 +7,7 @@
 #SBATCH --constraint="a100"
 #SBATCH --mem=16G
 #SBATCH --nodes=1
-#SBATCH --output=logs/video_creation.txt
+#SBATCH --output=logs/twod/video_creation_%j.txt      # %j = job id
 
 WORKDIR=${SLURM_SUBMIT_DIR}
 cd "${WORKDIR}" || exit 1

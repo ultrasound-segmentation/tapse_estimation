@@ -30,6 +30,16 @@ For a detailed explanation of how this pipeline works, see [`/twod/readme.md`](/
 In this pipeline, a 3d model is fed with sequences of N frames, and it tracks the landmarks in the whole time window at the same time. 
 The model is trained to reproduce heatmaps containing a "gaussian" centered on the ground truth coordinates. The coordinates are then extracted as the coordinates of the center of mass or of the max value of the output heatmaps. In order for the training to be stable, the radius of the gaussian starts at high values, and then is reduced gradually during the training. The obtained results are similar to the twod pipeline, but it has not been explored much.
 
+It uses the same `.env` and `division.txt` as the twod pipeline (no dataset conversion needed). From the repository root:
+
+```bash
+sbatch temporal_pipeline/training.sh    # train (heatmap method) -> temporal_pipeline/runs/<date>_heatmap_job<id>/best.pt
+sbatch temporal_pipeline/testing.sh     # landmark distances on the test split -> data/temporal_results/<run name>/testing
+sbatch temporal_pipeline/inference.sh   # clinical indices + Bland-Altman -> data/temporal_results/<run name>
+```
+
+See [`temporal_pipeline/REPORT_BEFORE_START.md`](temporal_pipeline/REPORT_BEFORE_START.md) for the state of the pipeline and the changes made.
+
 ## Getting Started
 
 ```bash

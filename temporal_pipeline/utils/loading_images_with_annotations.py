@@ -129,5 +129,9 @@ def visualize_dataset(dataset_path):
 
 
 if __name__ == "__main__":
-    dataset_path = "data/dataset_256/test.npz"
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    # test.npz created by `. setup.sh --division`
+    dataset_path = os.path.join(os.getenv("CONVERTED_DATASET_PATH", ""), "test.npz")
     visualize_dataset(dataset_path)

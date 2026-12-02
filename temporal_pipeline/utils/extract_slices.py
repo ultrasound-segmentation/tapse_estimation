@@ -1,7 +1,7 @@
 import numpy as np
 from scipy.ndimage import map_coordinates
 import cupy as cp
-from utils.plot import VolumeViewer, visualize_image
+from temporal_pipeline.utils.plot import VolumeViewer, visualize_image
 from cupyx.scipy.ndimage import rotate, affine_transform
 import math as m
 import h5py

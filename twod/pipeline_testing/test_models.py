@@ -212,7 +212,7 @@ def main():
 
     model_checkpoint = "checkpoints/best_model.pth"
     test_path = os.getenv("DATASET_PATH")
-    save_model_path = "data/predictions_path"
+    save_model_path = "data/twod_results/testing"
 
     os.makedirs(save_model_path, exist_ok=True)
 

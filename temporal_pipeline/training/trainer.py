@@ -1,3 +1,8 @@
+import csv
+import sys
+import time
+from datetime import datetime
+
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -9,9 +14,14 @@ from temporal_pipeline.postprocessing.coordinates_from_heatmaps import (
     center_of_mass_3d,
     argmax_3d,
 )
-from temporal_pipeline.utils.plot import save_image, visualize_image
 
 """class with all the helpers for training"""
+
+
+def log(message: str) -> None:
+    """Print a timestamped line, flushed immediately so it shows up in the
+    Slurm log (logs/temporal_training.txt) while the job is running."""
+    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}", flush=True)
 
 
 class Trainer:
@@ -91,7 +101,17 @@ class Trainer:
                 self.train_dataset.set_activation_radius(new_radius)
             elif hasattr(self.train_dataset, "activation_radius"):
                 self.train_dataset.activation_radius = int(new_radius)
-            print(f"Heatmap radius adjusted to {new_radius} at epoch {epoch}.")
+            log(f"Heatmap radius adjusted to {new_radius} at epoch {epoch}")
+
+    def _radius_still_shrinking(self) -> bool:
+        """True while the heatmap radius curriculum has not reached its minimum."""
+        return (
+            self.heatmap_training
+            and self.heatmap_initial_radius is not None
+            and self.heatmap_radius_step > 0
+            and self.heatmap_radius_step_epochs > 0
+            and self.current_heatmap_radius > self.heatmap_radius_min
+        )
 
     def fit(
         self,
@@ -101,10 +121,17 @@ class Trainer:
         early_stopping_patience: int | None = None,
     ) -> dict:
         patience_counter = 0
+        checkpoint_saved = False
+
+        log(
+            f"Start training: {epochs} epochs, {len(train_loader)} train batches, "
+            f"{len(val_loader)} val batches, checkpoints in {self.checkpoint_dir}"
+        )
 
         for epoch in range(1, epochs + 1):
-            # print epoch number
-            print(f"Epoch {epoch}/{epochs}")
+            epoch_start = time.time()
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
 
             if self.heatmap_training:
                 self._adjust_heatmap_radius(epoch)
@@ -116,7 +143,15 @@ class Trainer:
 
             val_loss = self._evaluate(val_loader)
 
-            if self.scheduler:
+            # While the heatmap radius is still shrinking the targets change every
+            # few epochs, so the validation distance is not comparable across
+            # epochs yet. Until the minimum radius is reached:
+            #   - the learning rate is not reduced (otherwise it decays to ~0
+            #     before the model ever trains on narrow, separable heatmaps)
+            #   - no checkpoint is saved and early stopping does not count
+            curriculum_running = self._radius_still_shrinking()
+
+            if self.scheduler and not curriculum_running:
                 # ReduceLROnPlateau expects a metric; others don't
                 if isinstance(
                     self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau
@@ -131,13 +166,14 @@ class Trainer:
             self.history["train_motion_loss"].append(train_losses["motion"])
             self.history["val_loss"].append(val_loss)
 
-            # early stopping logic
-            improved = val_loss < self.best_val_loss
+            # best checkpoint and early stopping: only at the final radius
+            improved = not curriculum_running and val_loss < self.best_val_loss
             if improved:
                 self.best_val_loss = val_loss
                 self._save_checkpoint(epoch, val_loss)
+                checkpoint_saved = True
                 patience_counter = 0
-            else:
+            elif not curriculum_running:
                 patience_counter += 1
 
             # calculate learning rete
@@ -158,17 +194,47 @@ class Trainer:
                     }
                 )
 
-            flag = " ✓" if improved else ""
-            print(
-                f"Epoch {epoch:>3}/{epochs} | "
-                f"train {train_losses['loss']:.4f} | val {val_loss:.4f} | "
-                f"lr {lr:.2e}{flag}"
+            # one line per epoch in the log
+            epoch_time = time.time() - epoch_start
+            gpu_mem = (
+                f" | gpu {torch.cuda.max_memory_allocated() / 1e9:.1f} GB"
+                if torch.cuda.is_available()
+                else ""
             )
+            radius = (
+                f" | radius {self.current_heatmap_radius}"
+                if self.heatmap_training
+                else ""
+            )
+            if improved:
+                flag = " | best, saved"
+            elif curriculum_running:
+                flag = " | radius still shrinking (lr fixed, no checkpoint)"
+            else:
+                flag = f" | no improvement ({patience_counter})"
+            log(
+                f"Epoch {epoch:>3}/{epochs} | "
+                f"train {train_losses['loss']:.4f} "
+                f"(dist/mse {train_losses['dist']:.4f}, motion {train_losses['motion']:.4f}) | "
+                f"val dist {val_loss:.4f} px | lr {lr:.2e}{radius} | "
+                f"{epoch_time:.0f} s{gpu_mem}{flag}"
+            )
+            self._write_history_csv(epoch, epoch_time)
 
             # stop if patience is exhausted
             if early_stopping_patience and patience_counter >= early_stopping_patience:
-                print(f"Early stopping triggered after {epoch} epochs.")
+                log(f"Early stopping triggered after {epoch} epochs")
                 break
+
+        # training ended before the minimum radius was reached (too few
+        # epochs): keep the last model, but say so
+        if not checkpoint_saved:
+            log(
+                f"WARNING: the minimum heatmap radius ({self.heatmap_radius_min}) was "
+                f"never reached (radius {self.current_heatmap_radius} at epoch {epoch}). "
+                "Saving the last epoch as best.pt; increase --epochs."
+            )
+            self._save_checkpoint(epoch, val_loss)
 
         # load the best model after training
         self._load_best_checkpoint()
@@ -190,7 +256,15 @@ class Trainer:
         train_motion = 0.0
 
         desc = f"Training Epoch {epoch}/{total_epochs}"
-        with tqdm(loader, desc=desc, unit="batch", leave=False) as pbar:
+        # the progress bar is only shown in an interactive terminal: in a
+        # Slurm log it would fill the file with carriage returns
+        with tqdm(
+            loader,
+            desc=desc,
+            unit="batch",
+            leave=False,
+            disable=not sys.stderr.isatty(),
+        ) as pbar:
             for images, masks in pbar:
                 images, masks = images.to(self.device), masks.to(self.device)
                 self.optimizer.zero_grad()
@@ -217,7 +291,6 @@ class Trainer:
                 elif self.heatmap_training:
                     # For heatmap training, use mean squared error plus distance error loss
                     loss, loss_breakdown = self.train_loss_fn(outputs, masks)
-                    print(loss_breakdown)
                 else:
                     raise Exception(
                         "you found a bug? This should never happen, signal it to the developers please"
@@ -228,10 +301,10 @@ class Trainer:
                 self.optimizer.step()
                 running_loss += loss.item()
 
-                # save total decomposed loss so as to log it into wandb
-                if not self.heatmap_training:
-                    train_dist += loss_breakdown["dist"]
-                    train_motion += loss_breakdown["motion"]
+                # save total decomposed loss so as to log it into wandb.
+                # In heatmap training the "distance" part is the heatmap MSE
+                train_dist += loss_breakdown["mse" if self.heatmap_training else "dist"]
+                train_motion += loss_breakdown["motion"]
 
                 pbar.set_postfix(loss=loss.item(), refresh=True)
 
@@ -282,7 +355,7 @@ class Trainer:
                 loss, _ = self.val_loss_fn(com_tensor, masks)
             elif self.heatmap_training:
                 # For validation, I prefer using the classic euclidean distance metric
-                outputs = argmax_3d(outputs, device=self.device)
+                outputs, _ = argmax_3d(outputs, device=self.device)
                 loss, _ = self.val_loss_fn(outputs, masks)
             else:
                 raise Exception(
@@ -310,58 +383,43 @@ class Trainer:
         path = self.checkpoint_dir / "best.pt"
         torch.save(state, path)
 
+    def _write_history_csv(self, epoch: int, epoch_time: float) -> None:
+        """Append the metrics of this epoch to <checkpoint_dir>/history.csv."""
+        path = self.checkpoint_dir / "history.csv"
+        new_file = epoch == 1 or not path.exists()
+        with open(path, "w" if epoch == 1 else "a", newline="") as f:
+            writer = csv.writer(f)
+            if new_file:
+                writer.writerow(
+                    [
+                        "epoch",
+                        "train_loss",
+                        "train_dist_or_mse",
+                        "train_motion",
+                        "val_dist",
+                        "learning_rate",
+                        "heatmap_radius",
+                        "epoch_seconds",
+                    ]
+                )
+            writer.writerow(
+                [
+                    epoch,
+                    self.history["train_loss"][-1],
+                    self.history["train_distance_loss"][-1],
+                    self.history["train_motion_loss"][-1],
+                    self.history["val_loss"][-1],
+                    self.history["learning_rate"][-1],
+                    self.current_heatmap_radius if self.heatmap_training else "",
+                    round(epoch_time, 1),
+                ]
+            )
+
     def _load_best_checkpoint(self) -> None:
         path = self.checkpoint_dir / "best.pt"
         if path.exists():
             state = torch.load(path, map_location=self.device)
             self.model.load_state_dict(state["model_state_dict"])
-            print(
+            log(
                 f"Loaded best checkpoint (epoch {state['epoch']}, val loss {state['val_loss']:.4f})"
             )
-
-
-# ----------------------------------------------------------------------
-# Usage example
-# ----------------------------------------------------------------------
-
-if __name__ == "__main__":
-    from torch.utils.data import TensorDataset
-
-    # --- Toy data ---
-    X = torch.randn(1000, 16)
-    y = (X[:, 0] > 0).long()
-
-    split = 800
-    train_ds = TensorDataset(X[:split], y[:split])
-    val_ds = TensorDataset(X[split:], y[split:])
-    train_loader = DataLoader(train_ds, batch_size=32, shuffle=True)
-    val_loader = DataLoader(val_ds, batch_size=64)
-
-    # --- Model ---
-    model = nn.Sequential(
-        nn.Linear(16, 64),
-        nn.ReLU(),
-        nn.Linear(64, 32),
-        nn.ReLU(),
-        nn.Linear(32, 2),
-    )
-
-    # --- Trainer ---
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=20)
-
-    trainer = Trainer(
-        model=model,
-        optimizer=optimizer,
-        loss_fn=nn.CrossEntropyLoss(),
-        device="cpu",
-        scheduler=scheduler,
-        checkpoint_dir="checkpoints",
-    )
-
-    history = trainer.fit(
-        train_loader,
-        val_loader,
-        epochs=20,
-        early_stopping_patience=5,
-    )

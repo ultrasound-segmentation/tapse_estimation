@@ -61,7 +61,27 @@ def interpolate_annotations_h5(annotation_path, save_path):
 
 
 if __name__ == "__main__":
-    folder = r"D:\mmissana\data\RV_PATIENTS\RV_patients_annotated"
+    import argparse
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    parser = argparse.ArgumentParser(
+        description="Interpolate missing annotations of the *_corrected.h5 files"
+    )
+    parser.add_argument(
+        "--input_dir",
+        default=os.getenv("DATASET_PATH"),
+        help="folder with one subfolder per patient (default: DATASET_PATH in .env)",
+    )
+    parser.add_argument(
+        "--output_dir",
+        required=True,
+        help="where to write the *_interpolated.h5 files (same subfolder structure). "
+        "Keep it inside the repo, the shared dataset folder is read-only",
+    )
+    cli_args = parser.parse_args()
+
+    folder = cli_args.input_dir
     for subfolder in os.listdir(folder):
         if subfolder == "readme.txt":
             continue
@@ -79,7 +99,9 @@ if __name__ == "__main__":
                     continue
                 else:
                     file_path = os.path.join(sub_path, file)
+                    save_dir = os.path.join(cli_args.output_dir, subfolder)
+                    os.makedirs(save_dir, exist_ok=True)
                     save_path = os.path.join(
-                        sub_path, file.replace("_corrected.h5", "_interpolated.h5")
+                        save_dir, file.replace("_corrected.h5", "_interpolated.h5")
                     )
                     interpolate_annotations_h5(file_path, save_path)

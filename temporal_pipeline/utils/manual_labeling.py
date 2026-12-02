@@ -642,30 +642,18 @@ if __name__ == "__main__":
 
     LUT = np.log(np.array(LUT)).astype(int) + 249
 
-    folder_path = r"D:\mmissana\data\RV_PATIENTS\RV_patients_converted"
-    save_folder = r"D:\mmissana\data\RV_PATIENTS\RV_patients_annotated"
-    # for subfolder in os.listdir(folder_path):
-    #     folder = os.path.join(folder_path, subfolder)
-    #     folder_save = os.path.join(save_folder, subfolder)
-    #     for file in os.listdir(folder):
-    #         os.makedirs(folder_save, exist_ok=True)
-    #         file_path = os.path.join(folder, file)
-    #         new_file_path = os.path.join(folder_save, file)
+    # Re-annotate one file interactively. The corrected file is written to
+    # --output: keep it inside the repo (e.g. data/annotations/...), never in
+    # the shared dataset folder.
+    import argparse
 
-    #     # **Check if file exists before loading**
-    #     if not os.path.exists(file_path) or os.path.exists(new_file_path):
-    #         print(f"Skipping {subfolder}, video_best_slice.npz not found or annotation has already been done.")
-    #         continue
-
-    #     print(f"Processing {subfolder}...")
-    #     print(file_path)
-    #     # **Load using NumPy**
-    #     annotate_single_point_per_video_h5(file_path, new_file_path, num_landmarks=3, LUT=LUT)
-    # find_already_annotated(file_path, r'data/2d_focused_rv/RV_focused_TEE_images_annotated', new_file_path, LUT)
-
-    reannotate_points_in_h5(
-        r"data/RV_PATIENTS/RV_patients_annotated/_9101815/P42A93R4.h5",
-        r"data/RV_PATIENTS/RV_patients_annotated/_9101815/P42A93R4_corrected.h5",
-        num_landmarks=3,
-        LUT=LUT,
+    parser = argparse.ArgumentParser(
+        description="Re-annotate the landmarks of an h5 file"
     )
+    parser.add_argument("--input", required=True, help="h5 file to re-annotate")
+    parser.add_argument(
+        "--output", required=True, help="where to save the corrected h5"
+    )
+    cli_args = parser.parse_args()
+
+    reannotate_points_in_h5(cli_args.input, cli_args.output, num_landmarks=3, LUT=LUT)

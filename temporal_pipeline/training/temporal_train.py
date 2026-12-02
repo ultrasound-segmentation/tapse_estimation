@@ -4,25 +4,25 @@ from torch.utils.data import DataLoader
 import torch.optim as optim
 import random
 import os
+import numpy as np
 import wandb  # Import wandb
-import h5py
+from dotenv import load_dotenv
 
-# TODO:maybe u have to set numpy seed if a run differs from the same one
 from temporal_pipeline.dataloader.data_prep import (
     RandomClipDataset,
     ValidationDataset,
     RandomClipDatasetForActivationMethod,
+    files_from_division,
 )
 from temporal_pipeline.models.models import UNet3D, EncoderDecoder_3d
-from temporal_pipeline.losses.distances import CombinedLossPenalty, CombinedLandmarkLoss
-from temporal_pipeline.losses.heatmap_losses import (
-    HeatmapMotionLoss,
-    HeatmapBCETopKLoss,
-)
+from temporal_pipeline.losses.distances import CombinedLandmarkLoss
+from temporal_pipeline.losses.heatmap_losses import HeatmapMotionLoss
 from temporal_pipeline.training.trainer import Trainer
 from temporal_pipeline.utils.save import get_experiment_path
 
 """ script for training"""
+
+load_dotenv()
 
 
 # Argument parser
@@ -40,10 +40,16 @@ def parse_args():
         "--batch_size", type=int, default=4, help="Batch size for DataLoader"
     )
     parser.add_argument(
-        "--dataset_path",
+        "--data_root",
         type=str,
-        default="data/final_reviewed_dataset_for_3d/",
-        help="Path of the dataset, divided into /train/, /val/ and /test/",
+        default=os.getenv("DATASET_PATH"),
+        help="Directory with the annotated h5 files (default: DATASET_PATH in .env)",
+    )
+    parser.add_argument(
+        "--division_txt",
+        type=str,
+        default=os.getenv("DIVISION_TXT_PATH"),
+        help="division.txt with the train/val/test split (default: DIVISION_TXT_PATH in .env)",
     )
     parser.add_argument(
         "--epochs", type=int, default=300, help="Number of training epochs"
@@ -116,6 +122,9 @@ def parse_args():
         default=None,
         help="Path to save model checkpoints",
     )
+    parser.add_argument(
+        "--num_workers", type=int, default=4, help="DataLoader worker processes"
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument(
         "--smooth_annotations",
@@ -147,10 +156,10 @@ def parse_args():
         "--wandb", action="store_true", help="if to log results on wandb"
     )
     parser.add_argument(
-        "--wandb_entity", type=str, default=None, help="master_thesis_NTNU_mmissana"
+        "--wandb_entity", type=str, default=None, help="wandb entity (team or user)"
     )
     parser.add_argument(
-        "--wandb_project", type=str, default="rv_focused_training", help="tapse"
+        "--wandb_project", type=str, default="rv_focused_training", help="wandb project"
     )
     parser.add_argument(
         "--window_len",
@@ -165,8 +174,15 @@ def parse_args():
 def main():
     args = parse_args()
 
+    # the 3D U-Net halves the time dimension 4 times (strides of 2)
+    if args.window_len % 16 != 0:
+        raise ValueError(
+            f"--window_len must be a multiple of 16, got {args.window_len}"
+        )
+
     torch.manual_seed(args.seed)
     random.seed(args.seed)
+    np.random.seed(args.seed)
 
     device = torch.device(
         "cuda"
@@ -200,11 +216,17 @@ def main():
                 "seed": args.seed,
                 "smooth_annotations": args.smooth_annotations,
                 "smooth_window": args.smooth_window,
+                "heatmap_training": args.heatmap_training,
+                "window_len": args.window_len,
+                "unet_initial_channels": args.unet_initial_channels,
+                "unet_res_units": args.unet_res_units,
             },
         )
 
-    train_path = os.path.join(args.dataset_path, "train")
-    val_path = os.path.join(args.dataset_path, "val")
+    # same train/val split as the twod pipeline, read from division.txt
+    train_files = files_from_division("train", args.division_txt, args.data_root)
+    val_files = files_from_division("val", args.division_txt, args.data_root)
+    print(f"Training files: {len(train_files)}, validation files: {len(val_files)}")
 
     if args.heatmap_training:
         # if the model outputs heatmap, the point coordinates need to be given in the form of
@@ -213,7 +235,7 @@ def main():
         # for the validation I prefer using a normal euclidean distance loss of the predicted points from
         # the ground truth
         train_dataset = RandomClipDatasetForActivationMethod(
-            train_path,
+            train_files,
             clip_length=args.window_len,
             transform=args.augm_version,
             smooth_annotations=args.smooth_annotations,
@@ -222,7 +244,7 @@ def main():
             peak_value=args.heatmap_peak_value,
         )
         val_dataset = ValidationDataset(
-            val_path,
+            val_files,
             clip_length=args.window_len,
             return_heatmaps=False,
             activation_radius=args.heatmap_initial_radius,
@@ -234,21 +256,39 @@ def main():
     else:
         # else the dataset needs to output just the point coordinates, and the loss is distance-based
         train_dataset = RandomClipDataset(
-            train_path,
+            train_files,
             clip_length=args.window_len,
             transform=args.augm_version,
             smooth_annotations=args.smooth_annotations,
             smooth_window=args.smooth_window,
         )
-        val_dataset = ValidationDataset(val_path, clip_length=args.window_len)
+        val_dataset = ValidationDataset(val_files, clip_length=args.window_len)
 
         train_loss = CombinedLandmarkLoss(
             lambda_motion=0.5, lambda_var=0, reduction="mean"
         )
         val_loss = CombinedLandmarkLoss(lambda_motion=0, lambda_var=0, reduction="mean")
 
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False)
+    def seed_worker(worker_id):
+        # each worker gets a different but reproducible seed
+        worker_seed = torch.initial_seed() % 2**32
+        np.random.seed(worker_seed)
+        random.seed(worker_seed)
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        worker_init_fn=seed_worker,
+        generator=g,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+    )
 
     # select the right model
     if args.model == "3D_UNet":

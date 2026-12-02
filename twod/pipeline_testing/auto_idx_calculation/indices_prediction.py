@@ -25,6 +25,13 @@ from twod.utils.plot import visualize_image, save_image
 
 load_dotenv()
 
+# A heartbeat is skipped when two landmarks are closer than this at its ED or ES
+# frame: the RV area spline cannot be fitted through (nearly) coinciding points
+# and the indices would be meaningless. Normal tricuspid annular diameters are
+# ~30-45 mm, and the apex is much farther, so this only catches broken predictions.
+MIN_LANDMARK_DISTANCE_MM = 10
+LANDMARK_NAMES = ("free wall", "septum", "apex")
+
 """
 This script processes cardiac ultrasound sequences stored in HDF5 files to estimate 
 right ventricular function indices such as TAPSE, RVLSF, and RVFAC. It uses a trained 
@@ -58,9 +65,6 @@ def predict_indices(
         ecg_times = f["ecg"]["ecg_times"][()]
         pixelsize = f["tissue"]["pixelsize"][()]
 
-    fs = 1 / (ecg_times[1] - ecg_times[0])  # ECG sampling frequency
-    dt = images_times[1] - images_times[0]  # Image frame interval
-
     # Reorient and normalize images
     if two_dimensional:  # preprocessing for 2d images
         images = apply_lut(images.transpose(2, 1, 0)[:, :, ::-1])
@@ -69,14 +73,6 @@ def predict_indices(
     else:  # three dimensional
         images = resize_or_crop_image_np_nokeypoints(images.transpose(2, 0, 1))
         images = images / images.max()
-
-    # Detect R-peaks in ECG
-    r_peaks = pan_tompkins_detector(ecg, fs, plot=False)
-    beat_start = [np.argmin(np.abs(images_times - ecg_times[r])) for r in r_peaks]
-
-    if count_beats:
-        # estract number of frames
-        num_frames = len(images)
 
     # Inference loop
     coordinates_array = np.zeros((len(images), 3, 2))
@@ -91,6 +87,65 @@ def predict_indices(
         ]
         for j in range(3):
             coordinates_array[i, j] = coords[j]
+
+    return indices_from_coordinates(
+        coordinates_array,
+        images_times,
+        ecg,
+        ecg_times,
+        pixelsize,
+        apply_filter=apply_filter,
+        reduction=reduction,
+        area_method=area_method,
+        best_combination=best_combination,
+        threshold_sudden=threshold_sudden,
+        avg_all=avg_all,
+    )
+
+
+def indices_from_coordinates(
+    coordinates_array,
+    images_times,
+    ecg,
+    ecg_times,
+    pixelsize,
+    apply_filter="none",
+    reduction="max",
+    area_method="triangle",
+    best_combination=False,
+    threshold_sudden=4,  # 2 mm
+    avg_all=False,
+    min_landmark_distance_mm=MIN_LANDMARK_DISTANCE_MM,
+    beats=None,
+):
+    """Compute the clinical indices from the landmark coordinates of a sequence.
+
+    Shared by the twod and the temporal pipeline, so both use exactly the same
+    filtering, heartbeat detection and index calculation.
+
+    coordinates_array: np.ndarray [T, 3, 2] with the (x, y) pixel coordinates of
+        the free-wall annulus, septal annulus and apex for each frame
+    images_times, ecg, ecg_times, pixelsize: read from the h5 file
+    min_landmark_distance_mm: heartbeats where two landmarks are closer than
+        this at the ED or ES frame are skipped (see MIN_LANDMARK_DISTANCE_MM)
+    beats: optional list; one dict per R-peak is appended to it, with
+        r_peak (ECG sample index), ed and es (frame indices, es None if not
+        computed), used (bool) and reason (why the heartbeat was skipped).
+        Used e.g. by the illustrative videos to show the ED/ES frames.
+
+    Raises ValueError if no heartbeat can be used.
+    """
+    if beats is None:
+        beats = []
+    coordinates_array = np.asarray(coordinates_array, dtype=float)
+    num_frames = len(coordinates_array)
+
+    fs = 1 / (ecg_times[1] - ecg_times[0])  # ECG sampling frequency
+    dt = images_times[1] - images_times[0]  # Image frame interval
+
+    # Detect R-peaks in ECG
+    r_peaks = pan_tompkins_detector(ecg, fs, plot=False)
+    beat_start = [np.argmin(np.abs(images_times - ecg_times[r])) for r in r_peaks]
 
     if best_combination:
         # set threshold sudden to the best
@@ -195,7 +250,10 @@ def predict_indices(
 
     # initialize the heart cycles count
     count = 0
+    used_rows = []  # rows of index_container that belong to a used heartbeat
     for i, frame_num in enumerate(beat_start):
+        beat = {"r_peak": int(r_peaks[i]), "ed": int(frame_num), "es": None}
+        beats.append(beat)
         # I need to select a window from the calculated arrays (window = 1 heartbeat)
         if (
             i == len(beat_start) - 1
@@ -204,6 +262,7 @@ def predict_indices(
                 len(coordinates_array) - frame_num < 20
             ):  # if the last r peak is too close to the end, i dont consider the last part
                 print("jump heartbeat")
+                beat.update(used=False, reason="too close to the end")
                 continue
             else:  # take the window from last r-peak to the end otherwise
 
@@ -217,11 +276,32 @@ def predict_indices(
             window_both = both_filters_array[beat_start[i] : beat_start[i + 1]]
             window_avg = coordinates_array_avg[beat_start[i] : beat_start[i + 1]]
 
-        # increase the count of heart cycles
-        count = count + 1
         # find the es frame based on the the frame in which the fw is the most distant from ed position (aka frame 0)
         es_frame = find_es(window_both)
         ed_frame = 0  # the end-diastole frame is frame 0 of the window since the window starts with the frame closest to the R-peak
+        beat["es"] = int(frame_num + es_frame)
+
+        # skip the heartbeat if two landmarks (nearly) coincide at ED or ES, in
+        # any of the filtered versions used by the calculators (coordinates in m)
+        closest = min(
+            (np.linalg.norm(w[f, a] - w[f, b]) * 1000, a, b)
+            for w in (window_unfiltered, window_kalman, window_avg, window_both)
+            for f in (ed_frame, es_frame)
+            for a, b in ((0, 1), (1, 2), (0, 2))
+        )
+        if closest[0] < min_landmark_distance_mm:
+            reason = (
+                f"{LANDMARK_NAMES[closest[1]]} and {LANDMARK_NAMES[closest[2]]} "
+                f"only {closest[0]:.1f} mm apart"
+            )
+            print(f"skip heartbeat at frame {frame_num}: {reason}")
+            beat.update(used=False, reason=reason)
+            continue
+        beat.update(used=True, reason="")
+
+        # increase the count of heart cycles
+        count = count + 1
+        used_rows.append(i)
 
         # fold = os.path.join(r"C:\Users\User\Desktop\test_es_ed_direction", patient.split('\\' )[0])
         """
@@ -278,6 +358,12 @@ def predict_indices(
             calculator.strain_sep,  # 15
             calculator.strain_mid,  # 16
         ]
+
+    # keep only the heartbeats that were used
+    index_container = index_container[used_rows]
+    if count == 0:
+        reasons = "; ".join(b["reason"] for b in beats) or "no R-peaks found"
+        raise ValueError(f"no usable heartbeat ({reasons})")
 
     if not best_combination:
         # pick max mean or min value across heartbeats based on specifications

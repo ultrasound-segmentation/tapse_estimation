@@ -5,10 +5,14 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from collections import defaultdict
 import h5py
+from dotenv import load_dotenv
 
+from temporal_pipeline.dataloader.data_prep import files_from_division
 from temporal_pipeline.pipeline_testing.indices_prediction.prediction_utils import (
     Predictor,
 )
+
+load_dotenv()
 
 LANDMARK_NAMES = ["TAfw", "TAsep", "Apex"]
 THRESHOLDS = list(range(0, 101))  # 0 to 100 inclusive
@@ -28,9 +32,6 @@ def parse_args():
         description="Test the trained model, save predictions, and compute error statistics."
     )
     parser.add_argument(
-        "--excel_path", type=str, required=True, help="Path where to save the excel."
-    )
-    parser.add_argument(
         "--heatmap_method",
         action="store_true",
         help="If the model was trained with the heatmap method.",
@@ -42,10 +43,23 @@ def parse_args():
         help="Path to the checkpoints of the trained model.",
     )
     parser.add_argument(
-        "--test_set_path",
+        "--split",
         type=str,
-        required=True,
-        help="Path of the folder with the hdf5/dicom files.",
+        default="test",
+        choices=["train", "val", "test"],
+        help="Split of division.txt to evaluate.",
+    )
+    parser.add_argument(
+        "--division_txt",
+        type=str,
+        default=os.getenv("DIVISION_TXT_PATH"),
+        help="division.txt (default: DIVISION_TXT_PATH in .env)",
+    )
+    parser.add_argument(
+        "--data_root",
+        type=str,
+        default=os.getenv("DATASET_PATH"),
+        help="Directory with the h5 files (default: DATASET_PATH in .env)",
     )
     parser.add_argument(
         "--unet_initial_channels",
@@ -301,8 +315,7 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
 
     predictor = Predictor(args)
-    predictor.create_prediction_excel()
-    paths = predictor.df["path"].dropna().tolist()
+    paths = files_from_division(args.split, args.division_txt, args.data_root)
 
     n_landmarks = len(LANDMARK_NAMES)
 
@@ -318,20 +331,22 @@ def main():
     # ------------------------------------------------------------------
     # Loop over every video
     # ------------------------------------------------------------------
-    for path in paths:
-        file_path = os.path.join(
-            args.test_set_path, "test_hdf5", str(path) + "_interpolated.h5"
-        )
+    for file_path in paths:
 
         # Load ultrasound + ECG data
         with h5py.File(file_path, "r") as f:
             pixelsize = f["tissue"]["pixelsize"][()]
 
-        pred, maxima, gt = predictor.compute_coordinates_annotations(file_path)
-
-        pred = to_numpy(pred)  # (1, N, 3, 2)
-        gt = to_numpy(gt)  # (1, N, 3, 2)
-        maxima = to_numpy(maxima).squeeze(0)  # (N, 3)
+        try:
+            pred, maxima, gt = predictor.predict_coordinates(
+                file_path, load_from_annotations=True
+            )
+        except ValueError as e:
+            # e.g. fewer annotated frames than --window_len
+            print(f"Skipping {file_path}: {e}")
+            continue
+        pred = pred[None]  # (1, N, 3, 2)
+        gt = gt[None]  # (1, N, 3, 2)
 
         pred[:, :, :, 0] *= pixelsize[0] * 1000
         pred[:, :, :, 1] *= pixelsize[1] * 1000
@@ -339,7 +354,8 @@ def main():
         gt[:, :, :, 1] *= pixelsize[1] * 1000
 
         errors = compute_euclidean_errors(pred, gt)  # (N, 3)
-        patient_id = str(path)
+        # patient id = name of the folder containing the h5 file
+        patient_id = os.path.basename(os.path.dirname(file_path))
 
         for lm in range(n_landmarks):
             lm_errors = errors[:, lm]

@@ -1,231 +1,279 @@
-import torch
-from torch.utils.data import Dataset
-import random
 import os
+import random
+from pathlib import Path
+
 import h5py
 import numpy as np
+import torch
+from dotenv import load_dotenv
+from torch.utils.data import Dataset
+
 from temporal_pipeline.augmentations.augm_3d import apply_transform
-from temporal_pipeline.utils.plot import visualize_image, VolumeViewer
 from temporal_pipeline.dataloader.preprocessing import (
     resize_or_crop_image_torch,
     apply_lut,
 )
 
+load_dotenv()
+
+# names of the sections in division.txt and the split name used in the code
+DIVISION_SECTIONS = {"Training:": "train", "Validation:": "val", "Test:": "test"}
+
+
+# ----------------------------------------------------------------------
+# Dataset split
+# ----------------------------------------------------------------------
+
+
+def files_from_division(split, division_txt=None, data_root=None):
+    """Return the list of h5 files belonging to a split of division.txt.
+
+    The same division file is used by the twod pipeline, so both pipelines
+    are trained/tested on exactly the same patients. The file looks like:
+
+        Validation:
+        106/P4299R84.h5
+        Test:
+        ...
+        Training:
+        ...
+
+    split: "train", "val" or "test"
+    division_txt: path to division.txt (default: DIVISION_TXT_PATH from .env)
+    data_root: directory the relative paths refer to (default: DATASET_PATH from .env)
+    """
+    if split not in DIVISION_SECTIONS.values():
+        raise ValueError(f"split must be one of {list(DIVISION_SECTIONS.values())}")
+
+    division_txt = division_txt or os.getenv("DIVISION_TXT_PATH")
+    data_root = data_root or os.getenv("DATASET_PATH", "")
+    if not division_txt or not os.path.isfile(division_txt):
+        raise FileNotFoundError(
+            f"Division file not found: {division_txt!r}. Set DIVISION_TXT_PATH in .env"
+        )
+
+    files = []
+    current = None
+    with open(division_txt, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            if line in DIVISION_SECTIONS:
+                current = DIVISION_SECTIONS[line]
+                continue
+            if current == split:
+                path = Path(line)
+                if not path.is_absolute():
+                    path = Path(data_root) / path
+                if not path.is_file():
+                    raise FileNotFoundError(f"H5 file not found: {path}")
+                files.append(str(path))
+
+    if not files:
+        raise ValueError(f"No files found for split '{split}' in {division_txt}")
+    return files
+
+
+def _collect_files(source):
+    """Accept either a list of h5 files or (legacy) a directory organised as
+    <dir>/<id>/<file>.h5, and return the list of h5 files."""
+    if isinstance(source, (list, tuple)):
+        return list(source)
+
+    files = []
+    for subfolder in sorted(os.listdir(source)):
+        if subfolder.startswith("."):
+            continue
+        for file in sorted(os.listdir(os.path.join(source, subfolder))):
+            if not file.startswith("."):
+                files.append(os.path.join(source, subfolder, file))
+    return files
+
+
+# ----------------------------------------------------------------------
+# Shared helpers
+# ----------------------------------------------------------------------
+
+
+def moving_average(annotations, window_size):
+    """Moving average smoothing of annotations across time.
+
+    annotations: [T, num_keypoints, 2] tensor
+    Returns: smoothed annotations of same shape
+    """
+    if window_size < 2:
+        return annotations
+
+    T = annotations.shape[0]
+    smoothed = annotations.clone()
+    for i in range(T):
+        start_idx = max(0, i - window_size // 2)
+        end_idx = min(T, i + window_size // 2 + 1)
+        smoothed[i] = annotations[start_idx:end_idx].mean(dim=0)
+    return smoothed
+
+
+def annotations_to_activation_maps(annotations, image_size, radius, peak_value):
+    """Create per-landmark cone-shaped heatmaps from point annotations.
+
+    annotations: [T, num_keypoints, 2] (x, y)
+    image_size: tuple (H, W)
+    radius: radius in pixels where the heatmap becomes 0
+    peak_value: value at the landmark position
+
+    Returns: [num_keypoints, T, H, W]
+    """
+    T, num_keypoints, _ = annotations.shape
+    H, W = image_size
+    device = annotations.device
+    dtype = annotations.dtype
+
+    # broadcastable coordinate grid [H, W, 1, 1]
+    y_coords = torch.arange(H, device=device, dtype=dtype).view(H, 1, 1, 1)
+    x_coords = torch.arange(W, device=device, dtype=dtype).view(1, W, 1, 1)
+
+    # keypoint coordinates [1, 1, T, num_keypoints]; keep the landmark order
+    kp_x = annotations[..., 0].reshape(1, 1, T, num_keypoints)
+    kp_y = annotations[..., 1].reshape(1, 1, T, num_keypoints)
+
+    dist = torch.sqrt((x_coords - kp_x) ** 2 + (y_coords - kp_y) ** 2)
+    activation_maps = torch.clamp(radius - dist, min=0.0)
+
+    # scale so the center is always the peak value
+    activation_maps = activation_maps * (float(peak_value) / float(max(radius, 1)))
+
+    return activation_maps.permute(3, 2, 0, 1).contiguous()
+
+
+def _load_annotated_clip(file_path, start, end):
+    """Load frames[start:end] and annotations[start:end] from an annotated h5,
+    normalised to [0, 1] and padded/cropped to 256x256.
+
+    Returns: clip [T, H, W], annotations [T, 3, 2]
+    """
+    with h5py.File(file_path, "r") as h5_file:
+        # only the clip is read from disk, not the whole acquisition
+        clip_acq = h5_file["frames"][:, :, start:end]
+        clip_ann = h5_file["annotations"][start:end]
+
+    clip_acq = torch.from_numpy(clip_acq).float().permute(2, 0, 1)
+    clip_ann = torch.from_numpy(clip_ann).float()
+
+    clip_acq = clip_acq - clip_acq.min()
+    clip_acq = clip_acq / (clip_acq.max() + 1e-7)
+
+    return resize_or_crop_image_torch(clip_acq, clip_ann)
+
+
+def clip_starts(n_frames, clip_length):
+    """Start indices of clips of clip_length that cover all n_frames.
+
+    Clips are non-overlapping, except the last one which is aligned with the
+    end of the video so that no frame is left out.
+    """
+    if n_frames < clip_length:
+        return []
+    starts = list(range(0, n_frames - clip_length + 1, clip_length))
+    if starts[-1] + clip_length < n_frames:
+        starts.append(n_frames - clip_length)
+    return starts
+
+
+# ----------------------------------------------------------------------
+# Datasets
+# ----------------------------------------------------------------------
+
 
 class RandomClipDataset(Dataset):
-    """this dataset clas should select sequences of clip_length frames, so as to
-    train the model to learn movement patterns in the data you feed it.
+    """Selects one random clip of clip_length frames per video, so the model
+    learns movement patterns. Returns point coordinates as targets.
 
-    dataset_path: path to the dataset of hdf5 files organized like this:
-     -dataset
-        -id1
-            -hdf5 file with acquisitions and annotations in ["frames"] and
-            ["annotations"] datasets
-        -id2
-            -...
-        id3
-        etc.
+    files: list of annotated h5 files (see files_from_division) or a directory
+        organised as <dir>/<id>/<file>.h5. Each h5 has "frames" and "annotations".
     clip_length: length of the clips to feed to the model
-    transform: version of the augmentation to apply: see temporal_pipeline/augmentations/augm_3d.py
+    transform: augmentation version, see temporal_pipeline/augmentations/augm_3d.py
     """
 
     def __init__(
         self,
-        dataset_path,
+        files,
         clip_length=64,
         transform=None,
         smooth_annotations=False,
         smooth_window=3,
     ):
-
-        # initialize
         self.clip_length = clip_length
         self.transform = transform
         self.smooth_annotations = smooth_annotations
         self.smooth_window = smooth_window
 
-        # initialize the paths of the video files
         self.video_files = []
-
-        # initialize video lengths
         self.video_lengths = []
 
-        # extract the paths of each sequence
-        for subfolder in os.listdir(dataset_path):
-            if not subfolder.startswith("."):
-                # TODO: see if this makes sense for a publication or if it's better just to have always the same videos
-                # now they are being selected based on if one video has the right amount of frames
-                for file in os.listdir(os.path.join(dataset_path, subfolder)):
-                    if not file.startswith("."):
-                        file_path = os.path.join(dataset_path, subfolder, file)
+        for file_path in _collect_files(files):
+            with h5py.File(file_path, "r") as h5_file:
+                T = h5_file["annotations"].shape[0]
 
-                        # exctract the number of frames in that acquisition
-                        with h5py.File(file_path, "r") as h5_file:
-                            T = h5_file["annotations"].shape[0]
-
-                        # check if the acquisition has enough frames
-                        if T >= self.clip_length:
-                            # if so, then append the path and the length in two lists,
-                            # to use them in the __getitem__ function
-                            self.video_lengths.append(T)
-                            self.video_files.append(file_path)
-
-    def _apply_moving_average(self, annotations, window_size):
-        """Apply moving average smoothing to annotations across time.
-
-        annotations: [T, num_keypoints, 2] or [T, 3, 2] tensor
-        window_size: size of the moving average window
-
-        Returns: smoothed annotations of same shape
-        """
-        if window_size < 2:
-            return annotations
-
-        T = annotations.shape[0]
-        smoothed = annotations.clone()
-
-        # Apply 1D moving average for each coordinate independently
-        for i in range(T):
-            start_idx = max(0, i - window_size // 2)
-            end_idx = min(T, i + window_size // 2 + 1)
-            smoothed[i] = annotations[start_idx:end_idx].mean(dim=0)
-
-        return smoothed
+            # only acquisitions with enough frames for one clip are used
+            if T >= self.clip_length:
+                self.video_lengths.append(T)
+                self.video_files.append(file_path)
 
     def __len__(self):
         return len(self.video_files)
 
-    def __getitem__(self, idx):
-        # extract the number of frames
+    def _random_clip(self, idx):
         T = self.video_lengths[idx]
+        # randint is inclusive: the last valid start is T - clip_length
+        start = random.randint(0, T - self.clip_length)
+        clip_acq, clip_ann = _load_annotated_clip(
+            self.video_files[idx], start, start + self.clip_length
+        )
 
-        # temporal cropping of the acquisition selection of a random index,
-        # accounting for the length of the clip
-        start = random.randint(0, T - self.clip_length - 1)
-        end = start + self.clip_length
-
-        # load acquisition and annotations
-        with h5py.File(self.video_files[idx], "r") as h5_file:
-
-            # clip the acquisitions and the annotations. I'm doing it like this so I don't load
-            # the entire acquisition in RAM but just the clip I need
-            clip_acq = h5_file["frames"][:, :, start:end]
-            clip_ann = h5_file["annotations"][start:end]
-
-        # convert to tensors and permute to (N, H, W)
-        clip_acq = torch.from_numpy(clip_acq).float()
-        clip_ann = torch.from_numpy(clip_ann).float()
-        clip_acq = clip_acq.permute(2, 0, 1)
-
-        # Normalize to [0, 1]
-        clip_acq = clip_acq - clip_acq.min()
-        clip_acq = clip_acq / (clip_acq.max() + 1e-7)
-
-        # pad or trim images
-        clip_acq, clip_ann = resize_or_crop_image_torch(clip_acq, clip_ann)
-
-        # apply moving average smoothing to annotations if requested
         if self.smooth_annotations:
-            clip_ann = self._apply_moving_average(clip_ann, self.smooth_window)
+            clip_ann = moving_average(clip_ann, self.smooth_window)
 
-        # apply the image augmentation if requested
         if self.transform:
             clip_acq, clip_ann = apply_transform(
                 clip_acq, clip_ann, version=self.transform
             )
-
-        # unsqueeze to pass it through the model
-        clip_acq = clip_acq.unsqueeze(0)
-
         return clip_acq, clip_ann
 
+    def __getitem__(self, idx):
+        clip_acq, clip_ann = self._random_clip(idx)
+        # add the channel dimension: [1, T, H, W]
+        return clip_acq.unsqueeze(0), clip_ann
 
-class RandomClipDatasetForActivationMethod(Dataset):
-    """this dataset class selects sequences of clip_length frames and returns
-    activation-style regression targets for each landmark.
 
-    dataset_path: path to the dataset of hdf5 files organized like this:
-     -dataset
-        -id1
-            -hdf5 file with acquisitions and annotations in ["frames"] and
-            ["annotations"] datasets
-        -id2
-            -...
-        id3
-        etc.
-    clip_length: length of the clips to feed to the model
-    transform: version of the augmentation to apply: see temporal_pipeline/augmentations/augm_3d.py
-    activation_radius: radius in pixels used to build the EDT-style heatmaps
+class RandomClipDatasetForActivationMethod(RandomClipDataset):
+    """Like RandomClipDataset, but the targets are heatmaps [3, T, H, W]
+    centred on each landmark (heatmap training).
+
+    activation_radius: radius in pixels of the heatmaps. It is reduced during
+        training by the Trainer through set_activation_radius.
+    peak_value: value of the heatmap at the landmark position
     """
 
     def __init__(
         self,
-        dataset_path,
+        files,
         clip_length=64,
         transform=None,
         smooth_annotations=False,
         smooth_window=3,
         activation_radius=100,
         peak_value=100.0,
-        normalize_activation_maps=False,
     ):
-
-        # initialize
-        self.clip_length = clip_length
-        self.transform = transform
-        self.smooth_annotations = smooth_annotations
-        self.smooth_window = smooth_window
+        super().__init__(
+            files,
+            clip_length=clip_length,
+            transform=transform,
+            smooth_annotations=smooth_annotations,
+            smooth_window=smooth_window,
+        )
         self.activation_radius = activation_radius
         self.peak_value = float(peak_value)
-        self.normalize_activation_maps = normalize_activation_maps
-
-        # initialize the paths of the video files
-        self.video_files = []
-
-        # initialize video lengths
-        self.video_lengths = []
-
-        # extract the paths of each sequence
-        for subfolder in os.listdir(dataset_path):
-            if not subfolder.startswith("."):
-                # TODO: see if this makes sense for a publication or if it's better just to have always the same videos
-                # now they are being selected based on if one video has the right amount of frames
-                for file in os.listdir(os.path.join(dataset_path, subfolder)):
-                    if not file.startswith("."):
-                        file_path = os.path.join(dataset_path, subfolder, file)
-
-                        # exctract the number of frames in that acquisition
-                        with h5py.File(file_path, "r") as h5_file:
-                            T = h5_file["annotations"].shape[0]
-
-                        # check if the acquisition has enough frames
-                        if T >= self.clip_length:
-                            # if so, then append the path and the length in two lists,
-                            # to use them in the __getitem__ function
-                            self.video_lengths.append(T)
-                            self.video_files.append(file_path)
-
-    def _apply_moving_average(self, annotations, window_size):
-        """Apply moving average smoothing to annotations across time.
-
-        annotations: [T, num_keypoints, 2] tensor
-        window_size: size of the moving average window
-
-        Returns: smoothed annotations of same shape
-        """
-        if window_size < 2:
-            return annotations
-
-        T = annotations.shape[0]
-        smoothed = annotations.clone()
-
-        # Apply 1D moving average for each coordinate independently
-        for i in range(T):
-            start_idx = max(0, i - window_size // 2)
-            end_idx = min(T, i + window_size // 2 + 1)
-            smoothed[i] = annotations[start_idx:end_idx].mean(dim=0)
-
-        return smoothed
 
     def set_activation_radius(self, radius):
         self.activation_radius = int(radius)
@@ -233,154 +281,44 @@ class RandomClipDatasetForActivationMethod(Dataset):
     def set_peak_value(self, peak_value):
         self.peak_value = float(peak_value)
 
-    def _annotations_to_activation_maps(self, annotations, image_size, radius):
-        """Create per-landmark EDT-style activation maps from point annotations.
-
-        annotations: [T, num_keypoints, 2]
-        image_size: tuple (H, W)
-        radius: maximum radius in pixels
-
-        Returns: [num_keypoints, T, H, W]
-        """
-        T, num_keypoints, _ = annotations.shape
-        H, W = image_size
-        device = annotations.device
-        dtype = annotations.dtype
-
-        # Create a broadcastable coordinate grid [H, W, 1, 1]
-        y_coords = torch.arange(H, device=device, dtype=dtype).view(H, 1, 1, 1)
-        x_coords = torch.arange(W, device=device, dtype=dtype).view(1, W, 1, 1)
-
-        # Keypoint coordinates: [T, num_keypoints]
-        # Keep the original time/keypoint order so each channel remains tied to the same landmark.
-        kp_x = annotations[..., 0].reshape(1, 1, T, num_keypoints)
-        kp_y = annotations[..., 1].reshape(1, 1, T, num_keypoints)
-
-        dist = torch.sqrt((x_coords - kp_x) ** 2 + (y_coords - kp_y) ** 2)
-        activation_maps = torch.clamp(radius - dist, min=0.0)
-
-        # Scale so the center is always the peak value.
-        activation_maps = activation_maps * (
-            float(self.peak_value) / float(max(radius, 1))
-        )
-
-        # Output shape: [num_keypoints, T, H, W]
-        return activation_maps.permute(3, 2, 0, 1).contiguous()
-
-    def __len__(self):
-        return len(self.video_files)
-
     def __getitem__(self, idx):
-        # extract the number of frames
-        T = self.video_lengths[idx]
-
-        # temporal cropping of the acquisition selection of a random index,
-        # accounting for the length of the clip
-        start = random.randint(0, T - self.clip_length)
-        end = start + self.clip_length
-
-        # load acquisition and annotations
-        with h5py.File(self.video_files[idx], "r") as h5_file:
-
-            # clip the acquisitions and the annotations. I'm doing it like this so I don't load
-            # the entire acquisition in RAM but just the clip I need
-            clip_acq = h5_file["frames"][:, :, start:end]
-            clip_ann = h5_file["annotations"][start:end]
-
-        # convert to tensors and permute to (N, H, W)
-        clip_acq = torch.from_numpy(clip_acq).float()
-        clip_ann = torch.from_numpy(clip_ann).float()
-        clip_acq = clip_acq.permute(2, 0, 1)
-
-        # Normalize to [0, 1]
-        clip_acq = clip_acq - clip_acq.min()
-        clip_acq = clip_acq / (clip_acq.max() + 1e-7)
-
-        # pad or trim images
-        clip_acq, clip_ann = resize_or_crop_image_torch(clip_acq, clip_ann)
-
-        # apply moving average smoothing to annotations if requested
-        if self.smooth_annotations:
-            clip_ann = self._apply_moving_average(clip_ann, self.smooth_window)
-
-        # apply the image augmentation if requested
-        if self.transform:
-            clip_acq, clip_ann = apply_transform(
-                clip_acq, clip_ann, version=self.transform
-            )
-
-        # convert coordinates to activation-style heatmaps
-        clip_ann = self._annotations_to_activation_maps(
+        clip_acq, clip_ann = self._random_clip(idx)
+        heatmaps = annotations_to_activation_maps(
             clip_ann,
             image_size=clip_acq.shape[1:],
             radius=self.activation_radius,
+            peak_value=self.peak_value,
         )
-
-        # unsqueeze to pass it through the model
-        clip_acq = clip_acq.unsqueeze(0)
-
-        return clip_acq, clip_ann
+        return clip_acq.unsqueeze(0), heatmaps
 
 
 class ValidationDataset(Dataset):
-    """
-    Validation dataset that returns all possible non-overlapping clips of length clip_length from each video.
-    Precomputes the mapping from dataset index to (video, start_frame) for efficient access.
-    dataset_path: path to the dataset of hdf5 files organized like this:
-     -dataset
-        -id1
-            -hdf5 file with acquisitions and annotations in ["frames"] and
-            ["annotations"] datasets
-        -id2
-            -...
-        id3
-        etc.
-    clip_length: length of the clips to feed to the model
-    transform: to be added, apply augmentations
-    return_heatmaps: if True, convert annotations to EDT heatmaps
-    activation_radius: radius for heatmaps
+    """Returns all clips of clip_length that cover each video (see clip_starts).
+
+    files: list of annotated h5 files or a directory (see RandomClipDataset)
+    return_heatmaps: if True, return heatmaps instead of point coordinates
     """
 
     def __init__(
         self,
-        dataset_path,
+        files,
         clip_length=64,
         return_heatmaps=False,
         activation_radius=5,
         peak_value=100.0,
-        normalize_activation_maps=True,
     ):
         self.clip_length = clip_length
         self.return_heatmaps = return_heatmaps
         self.activation_radius = activation_radius
         self.peak_value = float(peak_value)
-        self.normalize_activation_maps = normalize_activation_maps
 
-        # list of paths of the files
-        self.video_files = []
+        self.video_files = _collect_files(files)
+        self.clip_indices = []  # list of (video_idx, start_frame)
 
-        self.clip_indices = []  # List of (video_idx, start_frame)
-
-        # Gather all video files
-        for subfolder in os.listdir(dataset_path):
-            if not subfolder.startswith("."):
-                for file in os.listdir(os.path.join(dataset_path, subfolder)):
-                    if not file.startswith("."):
-                        self.video_files.append(
-                            os.path.join(dataset_path, subfolder, file)
-                        )
-
-        # Precompute all possible (video_idx, start_frame) pairs: I have to track the idx of the
-        # video and the number of clips i can obtain from that video
         for vid_idx, video_path in enumerate(self.video_files):
             with h5py.File(video_path, "r") as h5_file:
-                # extract numberof frame in the acquisition
                 T = h5_file["annotations"].shape[0]
-            # number of popossible clips
-            n_clips = T // self.clip_length
-            # track the video they belong to and the starting frame of the clip
-            for j in range(n_clips):
-                start = j * self.clip_length
+            for start in clip_starts(T, self.clip_length):
                 self.clip_indices.append((vid_idx, start))
 
     def set_activation_radius(self, radius):
@@ -389,213 +327,94 @@ class ValidationDataset(Dataset):
     def set_peak_value(self, peak_value):
         self.peak_value = float(peak_value)
 
-    def _annotations_to_activation_maps(self, annotations, image_size, radius):
-        """Create per-landmark EDT-style activation maps from point annotations.
-
-        annotations: [T, num_keypoints, 2]
-        image_size: tuple (H, W)
-        radius: maximum radius in pixels
-
-        Returns: [num_keypoints, T, H, W]
-        """
-        T, num_keypoints, _ = annotations.shape
-        H, W = image_size
-        device = annotations.device
-        dtype = annotations.dtype
-
-        # Create a broadcastable coordinate grid [H, W, 1, 1]
-        y_coords = torch.arange(H, device=device, dtype=dtype).view(H, 1, 1, 1)
-        x_coords = torch.arange(W, device=device, dtype=dtype).view(1, W, 1, 1)
-
-        # Keypoint coordinates: [T, num_keypoints]
-        # Keep the original time/keypoint order so each channel remains tied to the same landmark.
-        kp_x = annotations[..., 0].reshape(1, 1, T, num_keypoints)
-        kp_y = annotations[..., 1].reshape(1, 1, T, num_keypoints)
-
-        dist = torch.sqrt((x_coords - kp_x) ** 2 + (y_coords - kp_y) ** 2)
-        activation_maps = torch.clamp(radius - dist, min=0.0)
-
-        # Scale so the center is always the peak value.
-        activation_maps = activation_maps * (
-            float(self.peak_value) / float(max(radius, 1))
-        )
-
-        # Output shape: [num_keypoints, T, H, W]
-        return activation_maps.permute(3, 2, 0, 1).contiguous()
-
     def __len__(self):
         return len(self.clip_indices)
 
     def __getitem__(self, idx):
         vid_idx, start = self.clip_indices[idx]
-        video_path = self.video_files[vid_idx]
-        with h5py.File(video_path, "r") as h5_file:
-            clip_acq = h5_file["frames"][:, :, start : start + self.clip_length]
-            clip_ann = h5_file["annotations"][start : start + self.clip_length]
-
-        # convert to tensors and permute to (N, H, W)
-        clip_acq = torch.from_numpy(clip_acq).float()
-        clip_ann = torch.from_numpy(clip_ann).float()
-        clip_acq = clip_acq.permute(2, 0, 1)
-
-        # Normalize to [0, 1]
-        clip_acq = clip_acq - clip_acq.min()
-        clip_acq = clip_acq / (clip_acq.max() + 1e-7)
-
-        # pad or trim images
-        clip_acq, clip_ann = resize_or_crop_image_torch(clip_acq, clip_ann)
+        clip_acq, clip_ann = _load_annotated_clip(
+            self.video_files[vid_idx], start, start + self.clip_length
+        )
 
         if self.return_heatmaps:
-            clip_ann = self._annotations_to_activation_maps(
+            clip_ann = annotations_to_activation_maps(
                 clip_ann,
                 image_size=clip_acq.shape[1:],
                 radius=self.activation_radius,
+                peak_value=self.peak_value,
             )
 
-        # unsqueeze to pass it through the model
-        clip_acq = clip_acq.unsqueeze(0)
-
-        return clip_acq, clip_ann
+        return clip_acq.unsqueeze(0), clip_ann
 
 
 class SingleFileClipDataset(Dataset):
-    """
-    Dataset for testing/inference on a single file.
-    Returns all possible non-overlapping clips of length clip_length from the video,
-    starting from a specified frame.
+    """Clips of a single h5 file, for testing/inference.
 
-    file_path: path to a single hdf5 file with acquisitions and annotations
-    clip_length: length of the clips to feed to the model
-    start_frame: frame index to start from (default 0)
-    return_heatmaps: if True, convert annotations to EDT heatmaps
-    activation_radius: radius for heatmaps
-    peak_value: peak value for heatmaps
-    normalize_activation_maps: whether to normalize heatmaps
+    The clips cover every frame of the acquisition (see clip_starts); the start
+    frame of each clip is available in self.starts, so overlapping predictions
+    can be stitched back together.
+
+    load_from_annotations:
+        True  -> read the annotated "frames" and return the "annotations"
+                 (to compare predictions with the manual annotations)
+        False -> read the raw "tissue/data" with the same preprocessing used to
+                 create "frames". Every frame of the acquisition is used (some
+                 files have more tissue frames than annotated frames); the
+                 returned annotations are NaN.
     """
 
     def __init__(
         self,
         file_path,
         clip_length=32,
-        start_frame=0,
-        return_heatmaps=False,
-        activation_radius=5,
-        peak_value=100.0,
-        normalize_activation_maps=True,
-        load_from_annotations=False,  # use this when you need to compare the annotations to the predictions. Otherwise the images are loaded as new, and you loose the origin of the coordinates
+        load_from_annotations=False,
     ):
         self.file_path = file_path
         self.clip_length = clip_length
-        self.start_frame = int(start_frame)
-        self.return_heatmaps = return_heatmaps
-        self.activation_radius = activation_radius
-        self.peak_value = float(peak_value)
-        self.normalize_activation_maps = normalize_activation_maps
         self.load_from_annotations = load_from_annotations
 
-        # Get total number of frames
         with h5py.File(file_path, "r") as h5_file:
-            self.total_frames = h5_file["annotations"].shape[0]
+            if load_from_annotations:
+                self.total_frames = h5_file["annotations"].shape[0]
+            else:
+                self.total_frames = h5_file["tissue"]["data"].shape[2]
 
-        # Calculate number of clips from start_frame to end
-        available_frames = self.total_frames - self.start_frame
-        self.n_clips = available_frames // self.clip_length
-
-    def set_activation_radius(self, radius):
-        self.activation_radius = int(radius)
-
-    def set_peak_value(self, peak_value):
-        self.peak_value = float(peak_value)
-
-    def _annotations_to_activation_maps(self, annotations, image_size, radius):
-        """Create per-landmark EDT-style activation maps from point annotations.
-
-        annotations: [T, num_keypoints, 2]
-        image_size: tuple (H, W)
-        radius: maximum radius in pixels
-
-        Returns: [num_keypoints, T, H, W]
-        """
-        T, num_keypoints, _ = annotations.shape
-        H, W = image_size
-        device = annotations.device
-        dtype = annotations.dtype
-
-        # Create a broadcastable coordinate grid [H, W, 1, 1]
-        y_coords = torch.arange(H, device=device, dtype=dtype).view(H, 1, 1, 1)
-        x_coords = torch.arange(W, device=device, dtype=dtype).view(1, W, 1, 1)
-
-        # Keypoint coordinates: [T, num_keypoints]
-        kp_x = annotations[..., 0].reshape(1, 1, T, num_keypoints)
-        kp_y = annotations[..., 1].reshape(1, 1, T, num_keypoints)
-
-        dist = torch.sqrt((x_coords - kp_x) ** 2 + (y_coords - kp_y) ** 2)
-        activation_maps = torch.clamp(radius - dist, min=0.0)
-
-        # Scale so the center is always the peak value.
-        activation_maps = activation_maps * (
-            float(self.peak_value) / float(max(radius, 1))
-        )
-
-        # Output shape: [num_keypoints, T, H, W]
-        return activation_maps.permute(3, 2, 0, 1).contiguous()
+        self.starts = clip_starts(self.total_frames, self.clip_length)
+        if not self.starts:
+            raise ValueError(
+                f"{file_path} has {self.total_frames} frames, "
+                f"fewer than the clip length ({self.clip_length})"
+            )
 
     def __len__(self):
-        return self.n_clips
+        return len(self.starts)
 
     def __getitem__(self, idx):
-        # Calculate the actual frame range for this clip
-        clip_start = self.start_frame + idx * self.clip_length
-        clip_end = clip_start + self.clip_length
-
-        with h5py.File(self.file_path, "r") as h5_file:
-            if self.load_from_annotations:
-                clip_acq = h5_file["frames"][:, :, clip_start:clip_end]
-            else:
-                clip_acq = h5_file["tissue"]["data"][:, :, clip_start:clip_end]
-                # preprocessing that I also did when annotating and saving the images for the training set
-                clip_acq = clip_acq.transpose(2, 1, 0)[:, :, ::-1]
-                clip_acq = apply_lut(clip_acq)
-            clip_ann = h5_file["annotations"][clip_start:clip_end]
-
-        # convert to tensors and permute to (N, H, W)
-        clip_acq = torch.from_numpy(clip_acq).float()
-        clip_ann = torch.from_numpy(clip_ann).float()
+        start = self.starts[idx]
+        end = start + self.clip_length
 
         if self.load_from_annotations:
-            clip_acq = clip_acq.permute(2, 0, 1)
+            clip_acq, clip_ann = _load_annotated_clip(self.file_path, start, end)
+            return clip_acq.unsqueeze(0), clip_ann
 
-        # Normalize to [0, 1]
+        with h5py.File(self.file_path, "r") as h5_file:
+            clip_acq = h5_file["tissue"]["data"][:, :, start:end]
+
+        # same preprocessing used when the annotated "frames" were created
+        clip_acq = apply_lut(clip_acq.transpose(2, 1, 0)[:, :, ::-1])
+        clip_acq = torch.from_numpy(np.ascontiguousarray(clip_acq)).float()
+        clip_ann = torch.full((self.clip_length, 3, 2), float("nan"))
+
         clip_acq = clip_acq - clip_acq.min()
         clip_acq = clip_acq / (clip_acq.max() + 1e-7)
 
-        # pad or trim images
         clip_acq, clip_ann = resize_or_crop_image_torch(clip_acq, clip_ann)
-
-        if self.return_heatmaps:
-            clip_ann = self._annotations_to_activation_maps(
-                clip_ann,
-                image_size=clip_acq.shape[1:],
-                radius=self.activation_radius,
-            )
-
-        # unsqueeze to pass it through the model
-        clip_acq = clip_acq.unsqueeze(0)
-
-        return clip_acq, clip_ann
+        return clip_acq.unsqueeze(0), clip_ann
 
 
 if __name__ == "__main__":
-    device = torch.device(
-        "cuda"
-        if torch.cuda.is_available()
-        else "mps" if torch.backends.mps.is_available() else "cpu"
-    )
-    data_path = "data/final_reviewed_dataset/train"
-
-    dataset = RandomClipDatasetForActivationMethod(data_path, clip_length=64)
-    print(f"Number of clips: {len(dataset)}")
-    print(f"Clip shape: {dataset[0][0].shape}")
-    print(f"Keypoint shape: {dataset[0][1].shape}")
-
-    print(dataset)
+    train_files = files_from_division("train")
+    dataset = RandomClipDatasetForActivationMethod(train_files, clip_length=32)
+    print(f"Number of videos: {len(dataset)}")
+    x, y = dataset[0]
+    print(f"Clip shape: {x.shape}, target shape: {y.shape}")

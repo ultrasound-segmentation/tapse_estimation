@@ -7,7 +7,7 @@
 #SBATCH --constraint="a100"
 #SBATCH --mem=16G                 # Asking for 16GB RAM
 #SBATCH --nodes=1
-#SBATCH --output=logs/training.txt      # Specifying 'stdout'
+#SBATCH --output=logs/twod/training_%j.txt      # %j = job id
 
 
 
