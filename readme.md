@@ -91,20 +91,29 @@ sbatch validation.sh
 sbatch video_creation.sh
 
 ## Running full experiments (incl. the EchoCLIP foundation model)
-[`run_pipeline.sh`](./run_pipeline.sh) runs steps 2–6 in one job for a single experiment and writes everything to `twod/runs/<RUN_NAME>/` and `data/experiments/<RUN_NAME>/`, so experiments never overwrite each other:
+[`submit_experiments.sh`](./submit_experiments.sh) submits the U-Net baselines and the EchoCLIP variants, one job each. Each job uses [`run_pipeline.sh`](./run_pipeline.sh) to run steps 2–6. Run it from the repo root on the login node:
 
 ```bash
-RUN_NAME=unet_baseline MODEL=monai_U-Net sbatch run_pipeline.sh
-RUN_NAME=echoclip MODEL=echoclip_unet AUGM=7 sbatch run_pipeline.sh
+bash submit_experiments.sh                         # all five experiments
+bash submit_experiments.sh echoclip_frozen_augm7   # only the named ones
+SEED=43 bash submit_experiments.sh                 # another seed (default 42)
 ```
+
+Every launch gets its own `<batch>` (date and time), so runs never overwrite each other. `<run>` is the experiment name plus the seed, e.g. `unet_augm7_seed42`:
+
+| What | Location |
+|---|---|
+| Logs | `logs/foundation/<batch>/<run>_<jobid>.txt` |
+| Models | `twod/runs/foundation/<batch>/<run>/` |
+| Code used by the jobs | `twod/runs/foundation/<batch>/code/` |
+| Results | `data/experiments/foundation/<batch>/<run>/` |
+| Overview of all runs | `data/experiments/foundation/<batch>/experiments.tsv` |
 
 `MODEL=echoclip_unet` is a U-Net decoder on top of the image encoder of [EchoCLIP](https://huggingface.co/mkaichristensen/echo-clip), a ConvNeXt-Base trained on ~1M echocardiograms (see [`twod/models/foundation_models.py`](twod/models/foundation_models.py)). Download its weights once on the login node (compute jobs run offline):
 
 ```bash
 python -c "from huggingface_hub import hf_hub_download; hf_hub_download('mkaichristensen/echo-clip', 'open_clip_pytorch_model.bin')"
 ```
-
-[`submit_experiments.sh`](./submit_experiments.sh) submits the U-Net baselines and the EchoCLIP variants at once: `bash submit_experiments.sh`.
 
 
 ## Formatting

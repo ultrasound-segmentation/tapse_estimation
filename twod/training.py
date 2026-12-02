@@ -200,7 +200,6 @@ def train_model(
     save_model_path=None,
     thresh=0.9,
 ):
-    model.train()
     early_stopping = EarlyStopping(
         monitor="val_loss", mode="min", patience=patience, path=checkpoint_path
     )
@@ -215,6 +214,8 @@ def train_model(
     )
 
     for epoch in range(num_epochs):
+        # validate() switches to eval mode, so switch back before every epoch
+        model.train()
         print(f"Epoch {epoch + 1}/{num_epochs}")
         running_loss = 0.0
 
